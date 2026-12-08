@@ -1,4 +1,6 @@
 """End-to-end tests: run tcpmeter as a subprocess in front of a local upstream."""
+import asyncio
+import gc
 import json
 import os
 import signal
@@ -7,9 +9,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import types
 import unittest
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "tcpmeter.py")
+sys.path.insert(0, os.path.dirname(SCRIPT))
+import tcpmeter  # noqa: E402
 
 
 def free_port():
@@ -124,6 +130,57 @@ class TcpmeterTest(unittest.TestCase):
         self.proc.send_signal(signal.SIGTERM)
         out, _ = self.proc.communicate(timeout=5)
         self.assertIn("upstream connect failed", out)
+
+
+class GarbageCollectionTest(unittest.TestCase):
+    """In-process, so the test can force GC inside the relay's event loop."""
+
+    def test_idle_half_closed_connection_survives_gc(self):
+        # Client half-closes, then the upstream stays idle before replying. In that
+        # state nothing outside the connection references its tasks, which used to
+        # let the GC destroy them ("Task was destroyed but it is pending!").
+        up = socket.socket()
+        up.bind(("127.0.0.1", 0))
+        up.listen()
+        self.addCleanup(up.close)
+
+        def upstream():
+            conn, _ = up.accept()
+            with conn:
+                recv_all(conn)
+                time.sleep(1)
+                conn.sendall(b"y" * 1000)
+
+        result = []
+
+        def client(port):
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+                c.sendall(b"x" * 1000)
+                c.shutdown(socket.SHUT_WR)
+                result.append(recv_all(c))
+
+        async def main():
+            meter = tcpmeter.Meter("")
+            args = types.SimpleNamespace(connect_timeout=5, log_conns=False)
+            handler = tcpmeter.make_handler("r", up.getsockname(), meter, args)
+            srv = await asyncio.start_server(handler, "127.0.0.1", 0)
+            threading.Thread(target=upstream, daemon=True).start()
+            t = threading.Thread(target=client, args=(srv.sockets[0].getsockname()[1],))
+            t.start()
+            while t.is_alive():
+                gc.collect()
+                await asyncio.sleep(0.05)
+            for _ in range(20):  # let the handler finish its bookkeeping
+                if not meter.active:
+                    break
+                await asyncio.sleep(0.05)
+            srv.close()
+            return meter
+
+        meter = asyncio.run(main())
+        self.assertEqual(result, [1000])
+        self.assertEqual(meter.total["r"], {"tx": 1000, "rx": 1000, "conns": 1})
+        self.assertEqual(meter.active, 0)
 
 
 if __name__ == "__main__":

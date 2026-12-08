@@ -133,6 +133,19 @@ async def pump(reader, writer, meter, route, direction, conn):
         return False
 
 
+# The event loop holds tasks only weakly, and asyncio streams hold their readers
+# only weakly. A connection whose client has half-closed and whose upstream is
+# idle is therefore reachable from nothing but its own reference cycle, and the
+# garbage collector would destroy its tasks mid-transfer. Keep them alive here.
+_live_tasks = set()
+
+
+def keep_alive(task):
+    _live_tasks.add(task)
+    task.add_done_callback(_live_tasks.discard)
+    return task
+
+
 def set_nodelay(writer):
     sock = writer.get_extra_info("socket")
     if sock is not None:
@@ -146,6 +159,7 @@ def make_handler(route, upstream, meter, args):
     counter = iter(range(1, sys.maxsize))
 
     async def handle(creader, cwriter):
+        keep_alive(asyncio.current_task())
         conn_id = next(counter)
         peer = cwriter.get_extra_info("peername")
         try:
@@ -163,8 +177,8 @@ def make_handler(route, upstream, meter, args):
         conn = {"tx": 0, "rx": 0}
         start = time.monotonic()
 
-        up = asyncio.create_task(pump(creader, uwriter, meter, route, "tx", conn))
-        down = asyncio.create_task(pump(ureader, cwriter, meter, route, "rx", conn))
+        up = keep_alive(asyncio.create_task(pump(creader, uwriter, meter, route, "tx", conn)))
+        down = keep_alive(asyncio.create_task(pump(ureader, cwriter, meter, route, "rx", conn)))
         pending = {up, down}
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
