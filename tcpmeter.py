@@ -26,6 +26,9 @@ import sys
 import time
 
 BUF_SIZE = 64 * 1024
+# Pending connections the kernel queues before we accept them; capped by
+# net.core.somaxconn. asyncio's default of 100 drops connections in bursts.
+LISTEN_BACKLOG = 4096
 
 
 def fmt_bytes(n):
@@ -146,6 +149,73 @@ def keep_alive(task):
     return task
 
 
+class Resolver:
+    """Looks up the upstream host once and shares the answer for `ttl` seconds.
+
+    asyncio would otherwise call getaddrinfo for every connection, on a thread
+    pool of only min(32, CPUs + 4) threads. Under thousands of new connections
+    the lookups queue up, and connections time out waiting in that queue before
+    they ever reach the proxy. Concurrent callers share one in-flight lookup. If
+    a refresh fails, the previous addresses keep being used.
+    """
+
+    def __init__(self, host, port, ttl):
+        self.host, self.port, self.ttl = host, port, ttl
+        self.addrs = None
+        self.expires = 0.0
+        self.pending = None  # the in-flight lookup, shared by all callers
+
+    async def resolve(self):
+        if self.addrs and time.monotonic() < self.expires:
+            return self.addrs
+        if self.pending is None:
+            self.pending = asyncio.ensure_future(self._lookup())
+        # One caller timing out must not cancel the lookup the others wait on.
+        return await asyncio.shield(self.pending)
+
+    async def _lookup(self):
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(
+                self.host, self.port, type=socket.SOCK_STREAM)
+            addrs = []
+            for family, _, _, _, sockaddr in infos:
+                if (family, sockaddr) not in addrs:
+                    addrs.append((family, sockaddr))
+            self.addrs = addrs
+            self.expires = time.monotonic() + self.ttl
+        except OSError as e:
+            if not self.addrs:
+                raise
+            log(f"lookup of {self.host} failed ({e!r}); still using {self._fmt()}")
+            self.expires = time.monotonic() + min(self.ttl, 5)
+        finally:
+            self.pending = None
+        return self.addrs
+
+    def _fmt(self):
+        return ", ".join(sa[0] for _, sa in self.addrs)
+
+
+async def connect_upstream(resolver):
+    """Connect to the first upstream address that accepts, in resolver order."""
+    loop = asyncio.get_running_loop()
+    err = None
+    for family, sockaddr in await resolver.resolve():
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        try:
+            await loop.sock_connect(sock, sockaddr)
+        except OSError as e:
+            sock.close()
+            err = e
+            continue
+        except BaseException:
+            sock.close()
+            raise
+        return await asyncio.open_connection(sock=sock)
+    raise err
+
+
 def set_nodelay(writer):
     sock = writer.get_extra_info("socket")
     if sock is not None:
@@ -157,16 +227,19 @@ def set_nodelay(writer):
 
 def make_handler(route, upstream, meter, args):
     counter = iter(range(1, sys.maxsize))
+    resolver = Resolver(*upstream, args.dns_ttl)
 
     async def handle(creader, cwriter):
         keep_alive(asyncio.current_task())
         conn_id = next(counter)
         peer = cwriter.get_extra_info("peername")
+        t0 = time.monotonic()
         try:
             ureader, uwriter = await asyncio.wait_for(
-                asyncio.open_connection(*upstream), args.connect_timeout)
+                connect_upstream(resolver), args.connect_timeout)
         except (OSError, asyncio.TimeoutError) as e:
-            log(f"[{route}] #{conn_id} upstream connect failed: {e!r}")
+            log(f"[{route}] #{conn_id} {peer[0]}:{peer[1]} upstream connect failed "
+                f"after {time.monotonic() - t0:.1f}s: {e!r}")
             cwriter.close()
             return
 
@@ -227,7 +300,10 @@ async def main():
     p.add_argument("-i", "--interval", type=float, default=10,
                    help="seconds between status lines / state saves (default: %(default)s)")
     p.add_argument("-c", "--log-conns", action="store_true", help="log each connection on close")
-    p.add_argument("--connect-timeout", type=float, default=15)
+    p.add_argument("--connect-timeout", type=float, default=15,
+                   help="seconds to look up and connect to the upstream (default: %(default)s)")
+    p.add_argument("--dns-ttl", type=float, default=60,
+                   help="seconds to reuse the upstream's looked-up address (default: %(default)s)")
     args = p.parse_args()
 
     meter = Meter(args.state, reset=args.reset)
@@ -236,7 +312,8 @@ async def main():
 
     servers = []
     for name, listen, upstream in args.routes:
-        srv = await asyncio.start_server(make_handler(name, upstream, meter, args), *listen)
+        srv = await asyncio.start_server(make_handler(name, upstream, meter, args), *listen,
+                                         backlog=LISTEN_BACKLOG)
         servers.append(srv)
         log(f"relaying {listen[0]}:{listen[1]} -> {upstream[0]}:{upstream[1]}")
     log(meter.summary())

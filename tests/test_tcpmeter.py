@@ -1,5 +1,6 @@
 """End-to-end tests: run tcpmeter as a subprocess in front of a local upstream."""
 import asyncio
+import concurrent.futures
 import gc
 import json
 import os
@@ -12,6 +13,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "tcpmeter.py")
 sys.path.insert(0, os.path.dirname(SCRIPT))
@@ -120,6 +122,18 @@ class TcpmeterTest(unittest.TestCase):
         r = self.stop_meter()
         self.assertEqual(r["tx"], 1000)
 
+    def test_hostname_upstream_many_concurrent(self):
+        # "localhost" may resolve to ::1 first, where nothing listens: the relay
+        # must fall back to 127.0.0.1.
+        self.port = free_port()
+        self.route = f"127.0.0.1:{self.port}=localhost:{self.upstream.port}"
+        self.start_meter(new_route=False)
+        with concurrent.futures.ThreadPoolExecutor(20) as pool:
+            replies = list(pool.map(lambda _: self.transfer(100), range(20)))
+        self.assertEqual(replies, [3_000_000] * 20)
+        r = self.stop_meter()
+        self.assertEqual((r["tx"], r["conns"]), (2000, 20))
+
     def test_upstream_unreachable(self):
         dead = free_port()
         self.port = free_port()
@@ -129,7 +143,8 @@ class TcpmeterTest(unittest.TestCase):
             self.assertEqual(recv_all(c), 0)  # closed, not hung
         self.proc.send_signal(signal.SIGTERM)
         out, _ = self.proc.communicate(timeout=5)
-        self.assertIn("upstream connect failed", out)
+        # The client is named, so a failure can be traced to the app behind it.
+        self.assertRegex(out, r"#1 127\.0\.0\.1:\d+ upstream connect failed after \d")
 
 
 class GarbageCollectionTest(unittest.TestCase):
@@ -161,7 +176,7 @@ class GarbageCollectionTest(unittest.TestCase):
 
         async def main():
             meter = tcpmeter.Meter("")
-            args = types.SimpleNamespace(connect_timeout=5, log_conns=False)
+            args = types.SimpleNamespace(connect_timeout=5, log_conns=False, dns_ttl=60)
             handler = tcpmeter.make_handler("r", up.getsockname(), meter, args)
             srv = await asyncio.start_server(handler, "127.0.0.1", 0)
             threading.Thread(target=upstream, daemon=True).start()
@@ -181,6 +196,73 @@ class GarbageCollectionTest(unittest.TestCase):
         self.assertEqual(result, [1000])
         self.assertEqual(meter.total["r"], {"tx": 1000, "rx": 1000, "conns": 1})
         self.assertEqual(meter.active, 0)
+
+
+class ResolverTest(unittest.TestCase):
+    """The upstream lookup is shared, so bursts don't queue on the thread pool."""
+
+    def setUp(self):
+        self.calls = 0
+        self.fail = False
+        real = socket.getaddrinfo
+
+        def counting(*a, **k):
+            self.calls += 1
+            time.sleep(0.1)
+            if self.fail:
+                raise socket.gaierror(-2, "Name or service not known")
+            return real(*a, **k)
+
+        patcher = mock.patch("socket.getaddrinfo", counting)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_concurrent_callers_share_one_lookup(self):
+        async def main():
+            r = tcpmeter.Resolver("localhost", 80, ttl=60)
+            results = await asyncio.gather(*(r.resolve() for _ in range(500)))
+            await r.resolve()  # cached
+            return results
+
+        results = asyncio.run(main())
+        self.assertEqual(self.calls, 1)
+        self.assertIn(80, results[0][0][1])
+        self.assertTrue(all(x == results[0] for x in results))
+
+    def test_expires_after_ttl(self):
+        async def main():
+            r = tcpmeter.Resolver("localhost", 80, ttl=0.2)
+            await r.resolve()
+            await asyncio.sleep(0.3)
+            await r.resolve()
+
+        asyncio.run(main())
+        self.assertEqual(self.calls, 2)
+
+    def test_timed_out_caller_does_not_cancel_shared_lookup(self):
+        async def main():
+            r = tcpmeter.Resolver("localhost", 80, ttl=60)
+            patient = asyncio.ensure_future(r.resolve())
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(r.resolve(), 0.01)
+            return await patient
+
+        self.assertTrue(asyncio.run(main()))
+        self.assertEqual(self.calls, 1)
+
+    def test_failed_refresh_keeps_previous_addresses(self):
+        async def main():
+            r = tcpmeter.Resolver("localhost", 80, ttl=0)
+            first = await r.resolve()
+            self.fail = True
+            with mock.patch.object(tcpmeter, "log"):
+                again = await r.resolve()
+            self.assertEqual(again, first)
+            fresh = tcpmeter.Resolver("localhost", 80, ttl=0)
+            with self.assertRaises(OSError):
+                await fresh.resolve()
+
+        asyncio.run(main())
 
 
 if __name__ == "__main__":

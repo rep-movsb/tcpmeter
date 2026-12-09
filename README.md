@@ -70,7 +70,8 @@ To meter several proxies, pass several routes:
 | `--reset` | | Start counting from zero, for example at the start of a billing period. |
 | `-i`, `--interval SEC` | `10` | Seconds between status lines and state saves. |
 | `-c`, `--log-conns` | off | Log bytes per connection on close. |
-| `--connect-timeout SEC` | `15` | Timeout for connecting to the upstream proxy. |
+| `--connect-timeout SEC` | `15` | Timeout for looking up and connecting to the upstream proxy. |
+| `--dns-ttl SEC` | `60` | How long to reuse the upstream proxy's looked-up address before looking it up again. If a new lookup fails, the previous address is kept. |
 
 The state file is plain JSON. You can read it at any time:
 

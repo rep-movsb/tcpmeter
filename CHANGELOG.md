@@ -7,8 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--dns-ttl` (default 60 s): how long the upstream proxy's looked-up address is
+  reused.
+
+### Changed
+
+- The `upstream connect failed` log line now names the client's address and how
+  long the attempt took, so a failure can be traced to the application behind it.
+
 ### Fixed
 
+- Connections failed with `upstream connect failed: TimeoutError` under heavy
+  load even though the proxy was responsive. Every connection looked up the
+  proxy's hostname again, on asyncio's small thread pool (12 threads on an
+  8-CPU machine), and time spent waiting in that queue counted against
+  `--connect-timeout`. Applications that opened many short connections were hit
+  much harder than those holding long-lived ones. The address is now looked up
+  once, shared by all connections, and refreshed every `--dns-ttl` seconds.
+- Bursts of new connections could time out on the client side before tcpmeter
+  accepted them, because the listen backlog was asyncio's default of 100. It is
+  now 4096 (capped by `net.core.somaxconn`).
 - Connections could be dropped mid-transfer, logging
   `Task was destroyed but it is pending!`. When a client had half-closed its side
   and the upstream proxy was idle, nothing outside the connection referenced its
